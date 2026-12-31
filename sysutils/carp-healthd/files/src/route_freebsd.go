@@ -16,10 +16,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// PF_ROUTE broadcasts unrelated events to the request socket. During a
+// handover a single lost reply must not stall withdrawal of both /1 pairs
+// until the entire routing table has been quiet for a receive timeout.
+const routeReplyTimeout = 100 * time.Millisecond
+
 var routeSeq atomic.Int32
 
 func (p *freeBSDPlatform) GetRoute(spec RouteSpec) (string, bool, error) {
 	msg, err := routeRequest(unix.RTM_GET, spec)
+	// A GET is safe to repeat on a fresh socket. Never replay mutations here.
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		msg, err = routeRequest(unix.RTM_GET, spec)
+	}
 	if err != nil {
 		if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.ENOENT) {
 			return "", false, nil
@@ -118,20 +127,35 @@ func routeRequest(msgType int, spec RouteSpec) (*bsdroute.RouteMessage, error) {
 	}
 	defer unix.Close(fd)
 
-	tv := unix.NsecToTimeval((2 * time.Second).Nanoseconds())
-	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
-		return nil, fmt.Errorf("route receive timeout: %w", err)
+	// Leave room for address and route notifications from a group takeover.
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 256*1024); err != nil {
+		return nil, fmt.Errorf("route receive buffer: %w", err)
 	}
 	if _, err := unix.Write(fd, raw); err != nil {
 		return nil, fmt.Errorf("write route request: %w", err)
 	}
+	return readRouteReply(fd, seq, time.Now().Add(routeReplyTimeout))
+}
 
+func readRouteReply(fd, seq int, deadline time.Time) (*bsdroute.RouteMessage, error) {
 	buf := make([]byte, 64*1024)
 	for {
+		remaining := time.Until(deadline)
+		// A zero timeval means an unbounded wait.
+		if remaining < time.Microsecond {
+			return nil, fmt.Errorf("route request timeout: %w", os.ErrDeadlineExceeded)
+		}
+		tv := unix.NsecToTimeval(remaining.Nanoseconds())
+		if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+			return nil, fmt.Errorf("route receive timeout: %w", err)
+		}
 		n, err := unix.Read(fd, buf)
 		if err != nil {
+			if err == unix.EINTR {
+				continue
+			}
 			if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
-				return nil, fmt.Errorf("route request timeout: %w", err)
+				return nil, fmt.Errorf("route request timeout: %w", os.ErrDeadlineExceeded)
 			}
 			return nil, fmt.Errorf("read route response: %w", err)
 		}
