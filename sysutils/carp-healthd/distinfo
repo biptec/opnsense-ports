@@ -3,3 +3,5 @@ SHA256 (golang-net-v0.55.0_GH0.tar.gz) = 38f60aa36e15d9233e9a4386f020168adaca5c8
 SIZE (golang-net-v0.55.0_GH0.tar.gz) = 1341991
 SHA256 (golang-sys-v0.45.0_GH0.tar.gz) = 5ffcccf93ea6dc5fc7b315e49f8cdc5ec21763ffcd97c96ba262a565101a3107
 SIZE (golang-sys-v0.45.0_GH0.tar.gz) = 1549000
+SHA256 (zeebo-xxh3-v1.2.1_GH0.tar.gz) = 992cc4571f539543228897c9b868a77229a9dd79c1f3047890f60fe9eb2df628
+SIZE (zeebo-xxh3-v1.2.1_GH0.tar.gz) = 297248
