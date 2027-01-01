@@ -68,7 +68,7 @@ func haReady(t *testing.T, h *haMasterHandler, instance string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(h.ready, data, 0600); err != nil {
+	if err := os.WriteFile(h.ready+"."+instance, data, 0600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -154,7 +154,7 @@ func TestHAMasterHealthFailClosed(t *testing.T) {
 	if got := haRequest(h, url); got != http.StatusOK {
 		t.Fatalf("matching pending queue fingerprint returned %d", got)
 	}
-	if err := os.WriteFile(h.ready, []byte(`{"ready":true}`), 0600); err != nil {
+	if err := os.WriteFile(h.ready+".vlan2821-104", []byte(`{"ready":true}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if got := haRequest(h, url); got != http.StatusServiceUnavailable {
@@ -244,7 +244,7 @@ func TestHAMasterFastColdValidationDoesNotReturnFalseDown(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(handler.ready, data, 0600)
+		return os.WriteFile(handler.ready+"."+instance, data, 0600)
 	})
 	for range 3 {
 		if got := haRequest(handler, "/ha-master?carp=vlan2821-104"); got != http.StatusOK {
@@ -274,7 +274,7 @@ func BenchmarkHAMasterSteady2VCPU(b *testing.B) {
 		b.Fatal(err)
 	}
 	data, _ := json.Marshal(haMasterCache{Fingerprint: fingerprint, Ready: true, Epoch: epoch})
-	if err := os.WriteFile(h.ready, data, 0600); err != nil {
+	if err := os.WriteFile(h.ready+".vlan2821-104", data, 0600); err != nil {
 		b.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/ha-master?carp=vlan2821-104", nil)
@@ -334,7 +334,7 @@ func TestHAMasterLiveFreeBSD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(h.ready, payload, 0600); err != nil {
+	if err := os.WriteFile(h.ready+".vlan2821-104", payload, 0600); err != nil {
 		t.Fatal(err)
 	}
 	sock := filepath.Join(dir, "health.sock")
@@ -372,7 +372,7 @@ func TestHAMasterLiveFreeBSD(t *testing.T) {
 	if status := get(); status != want {
 		t.Fatalf("native CARP %s returned HTTP %d (want %d)", wantRole, status, want)
 	}
-	if err := os.Remove(h.ready); err != nil {
+	if err := os.Remove(h.ready + ".vlan2821-104"); err != nil {
 		t.Fatal(err)
 	}
 	if status := get(); status != http.StatusServiceUnavailable {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"github.com/zeebo/xxh3"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -31,6 +34,7 @@ const (
 )
 
 type haMasterCache struct {
+	Expires     int64  `json:"expires"`
 	Fingerprint string `json:"fingerprint"`
 	Ready       bool   `json:"ready"`
 	Epoch       string `json:"epoch"`
@@ -51,9 +55,13 @@ type haMasterHandler struct {
 	epoch    string
 	probe    func(context.Context, string) error
 
-	mu        sync.Mutex
-	attempted map[string]string
-	inFlight  map[string]*haColdCall
+	mu         sync.Mutex
+	retry      map[string]haRetry
+	observed   map[string]bool
+	freshStart bool
+	now        func() time.Time
+	pending    string
+	inFlight   map[string]*haColdCall
 }
 
 func haMasterSocketPath(statusSocket string) string {
@@ -62,15 +70,15 @@ func haMasterSocketPath(statusSocket string) string {
 
 func newHAMasterHandler(ctx context.Context, platform Platform, config, queue, ready, epoch string, probe func(context.Context, string) error) *haMasterHandler {
 	return &haMasterHandler{
-		platform:  platform,
-		ctx:       ctx,
-		config:    config,
-		queue:     queue,
-		ready:     ready,
-		epoch:     epoch,
-		probe:     probe,
-		attempted: make(map[string]string),
-		inFlight:  make(map[string]*haColdCall),
+		platform: platform,
+		ctx:      ctx,
+		config:   config,
+		queue:    queue,
+		ready:    ready,
+		epoch:    epoch,
+		probe:    probe,
+		retry:    make(map[string]haRetry), observed: make(map[string]bool), now: time.Now, pending: filepath.Join(filepath.Dir(queue), "hasync_peer_pending"),
+		inFlight: make(map[string]*haColdCall),
 	}
 }
 
@@ -101,17 +109,26 @@ func (h *haMasterHandler) fingerprint(instance string) (string, error) {
 	return fmt.Sprintf("%016x%016x:%s:%d", digest.Hi, digest.Lo, instance, queueBit), nil
 }
 
-func (h *haMasterHandler) cachedReady(fingerprint, epoch string) bool {
-	f, err := os.Open(h.ready)
+func (h *haMasterHandler) cachedReady(instance, fingerprint, epoch string) bool {
+	if _, err := os.Stat(h.pending); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	f, err := os.Open(h.ready + "." + instance)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	var record haMasterCache
-	if err := json.NewDecoder(io.LimitReader(f, 512)).Decode(&record); err != nil {
+	data, err := io.ReadAll(io.LimitReader(f, 513))
+	if err != nil || len(data) > 512 {
 		return false
 	}
-	return record.Ready && record.Fingerprint == fingerprint && record.Epoch == epoch
+	record := haMasterCache{Expires: -1}
+	if json.Unmarshal(data, &record) != nil {
+		return false
+	}
+	now := h.now().Unix()
+	return record.Ready && record.Fingerprint == fingerprint && record.Epoch == epoch &&
+		(record.Expires == 0 || (record.Expires > now && record.Expires <= now+10))
 }
 
 func (h *haMasterHandler) epochValue(instance string) (string, error) {
@@ -132,76 +149,166 @@ func (h *haMasterHandler) epochValue(instance string) (string, error) {
 	return strings.Join(epochs[:], ":"), nil
 }
 
-type haColdCall struct {
-	key  string
-	done chan struct{}
+// The CARP script may be queued behind other hooks. Once we have seen
+// BACKUP, never admit the old decision, even on a very fast failback.
+// File revocation uses the same lock as the PHP publisher. Never wait here.
+func (h *haMasterHandler) owns(instance, iface string, vhid int) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	state, err := h.platform.GetCARP(iface, vhid)
+	if err != nil || state.State != "MASTER" {
+		delete(h.retry, instance)
+		if _, seen := h.observed[instance]; seen {
+			h.observed[instance] = false
+		}
+		return false
+	}
+	active, seen := h.observed[instance]
+	if !seen && len(h.observed) >= 256 {
+		return false
+	}
+	if !active && (seen || h.freshStart) {
+		// A probe that started under the previous role must finish before
+		// we can revoke its decision and start a fresh handshake.
+		if h.inFlight[instance] != nil {
+			return false
+		}
+		lock, err := os.OpenFile(h.ready+".lock", os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return false
+		}
+		defer lock.Close()
+		if unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil {
+			return false
+		}
+		if err := os.Remove(h.ready + "." + instance); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		// Rotate the listener epoch too, so another request already in
+		// flight cannot accept a result spanning two ownership periods.
+		b := make([]byte, 16)
+		if _, err := rand.Read(b); err != nil {
+			return false
+		}
+		path := h.epoch + "." + instance
+		f, err := os.CreateTemp(filepath.Dir(path), ".ha-epoch-*")
+		if err != nil {
+			return false
+		}
+		defer os.Remove(f.Name())
+		_, err = fmt.Fprintf(f, "%x", b)
+		if f.Close() != nil || err != nil || os.Rename(f.Name(), path) != nil {
+			return false
+		}
+	}
+	h.observed[instance] = true
+	return true
 }
 
-// A single cold validation may be needed on an ownership/config epoch change.
-// Healthy peers normally finish inside the HAProxy check budget; a slow peer
-// fails closed while the validation continues outside the request deadline.
-func (h *haMasterHandler) validateOnce(ctx context.Context, instance, fingerprint string) {
+type haRetry struct {
+	key   string
+	after time.Time
+	delay time.Duration
+}
+
+type haColdCall struct {
+	key    string
+	done   chan struct{}
+	legacy bool
+}
+
+var errLegacyCurrent = errors.New("legacy peer confirmed this request only")
+
+// The handler shares one probe between IPv4 and IPv6. Back off only when
+// validation produced no usable record. Never suppress retries permanently.
+func (h *haMasterHandler) validateOnce(ctx context.Context, instance, fingerprint, epoch string) bool {
 	if h.probe == nil {
-		return
-	}
-	epoch, err := h.epochValue(instance)
-	if err != nil {
-		return
+		return false
 	}
 	key := fingerprint + "|" + epoch
 	h.mu.Lock()
-	if h.attempted[instance] == key {
-		call := h.inFlight[instance]
-		h.mu.Unlock()
-		if call != nil && call.key == key {
-			select {
-			case <-call.done:
-			case <-ctx.Done():
-			case <-time.After(1500 * time.Millisecond):
-			}
-		}
-		return
-	}
-	// Never spawn parallel PHP probes for different CARP instances. The
-	// public health path is not a way to flood the native XML-RPC control plane.
-	if len(h.inFlight) != 0 {
-		h.mu.Unlock()
-		return
-	}
-	if len(h.attempted) >= 128 {
-		if _, existing := h.attempted[instance]; !existing {
+	call := h.inFlight[instance]
+	if call == nil {
+		previous := h.retry[instance]
+		if len(h.inFlight) != 0 || !h.observed[instance] ||
+			(previous.key == key && h.now().Before(previous.after)) || h.cachedReady(instance, fingerprint, epoch) {
 			h.mu.Unlock()
-			return
+			return false
 		}
-	}
-	h.attempted[instance] = key
-	call := &haColdCall{key: key, done: make(chan struct{})}
-	h.inFlight[instance] = call
-	h.mu.Unlock()
-
-	go func() {
-		probeCtx, cancel := context.WithTimeout(h.ctx, 90*time.Second)
-		defer cancel()
-		if err := h.probe(probeCtx, instance); err != nil && !errors.Is(err, context.Canceled) {
-			log.Printf("HA MASTER cold validation for %s failed: %v", instance, err)
-		}
-		h.mu.Lock()
-		if h.inFlight[instance] == call {
+		call = &haColdCall{key: key, done: make(chan struct{})}
+		h.inFlight[instance] = call
+		go func() {
+			probeCtx, cancel := context.WithTimeout(h.ctx, 8*time.Second)
+			defer cancel()
+			err := h.probe(probeCtx, instance)
+			call.legacy = errors.Is(err, errLegacyCurrent)
+			if err != nil && !call.legacy && !errors.Is(err, context.Canceled) {
+				log.Printf("HA MASTER cold validation for %s failed: %v", instance, err)
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if !call.legacy && h.observed[instance] && !h.cachedReady(instance, fingerprint, epoch) {
+				delay := time.Second
+				if previous.key == key {
+					delay = min(2*previous.delay, 10*time.Second)
+				}
+				h.retry[instance] = haRetry{key: key, delay: delay, after: h.now().Add(delay)}
+			} else {
+				delete(h.retry, instance)
+			}
 			delete(h.inFlight, instance)
-		}
-		close(call.done)
-		h.mu.Unlock()
-	}()
-
+			close(call.done)
+		}()
+	}
+	h.mu.Unlock()
+	if call.key != key {
+		return false
+	}
 	select {
 	case <-call.done:
+		return call.legacy
 	case <-ctx.Done():
 	case <-time.After(1500 * time.Millisecond):
 	}
+	return false
+}
+
+// A durable local queue is the outbox. If the first notification was lost
+// during a partition, repeat it until replay clears the queue. Healthy
+// routers perform only a local stat, no periodic peer requests.
+func retryPending(ctx context.Context, queue string, ticks <-chan time.Time, notify func(context.Context) error) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, open := <-ticks:
+			if !open {
+				return
+			}
+			if info, err := os.Stat(queue); err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := notify(attempt)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				log.Printf("HA pending notification: %v", err)
+			}
+		}
+	}
+}
+
+func watchPending(ctx context.Context) {
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	retryPending(ctx, haMasterQueuePath, ticker.C, func(c context.Context) error {
+		return exec.CommandContext(c, "/usr/local/sbin/configctl", "system", "ha", "exec", "notify_pending", "", "").Run()
+	})
 }
 
 func (h *haMasterHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-CARP-Health", "go-v2")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if r.Method != http.MethodGet || r.URL.Path != "/ha-master" {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
@@ -219,11 +326,7 @@ func (h *haMasterHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	state, err := h.platform.GetCARP(iface, vhid)
-	if err != nil || state.State != "MASTER" {
-		h.mu.Lock()
-		delete(h.attempted, instance)
-		h.mu.Unlock()
+	if !h.owns(instance, iface, vhid) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -238,18 +341,15 @@ func (h *haMasterHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if !h.cachedReady(fingerprint, epoch) {
-		h.validateOnce(r.Context(), instance, fingerprint)
-		epoch, err = h.epochValue(instance)
-		if err != nil || !h.cachedReady(fingerprint, epoch) {
+	legacy := false
+	if !h.cachedReady(instance, fingerprint, epoch) {
+		legacy = h.validateOnce(r.Context(), instance, fingerprint, epoch)
+		if !legacy && !h.cachedReady(instance, fingerprint, epoch) {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
 		}
 	}
-
-	// A role or config change during the read must fail closed.
-	state, err = h.platform.GetCARP(iface, vhid)
-	if err != nil || state.State != "MASTER" {
+	if !h.owns(instance, iface, vhid) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -259,7 +359,7 @@ func (h *haMasterHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secondEpoch, err := h.epochValue(instance)
-	if err != nil || secondEpoch != epoch || !h.cachedReady(fingerprint, epoch) {
+	if err != nil || secondEpoch != epoch || (!legacy && !h.cachedReady(instance, fingerprint, epoch)) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -268,11 +368,35 @@ func (h *haMasterHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func phpHAMasterColdProbe(ctx context.Context, instance string) error {
-	const script = `$_SERVER["REQUEST_METHOD"]="GET"; $_GET["carp"]=$argv[1]; require "` + haMasterPHPPath + `";`
-	cmd := exec.CommandContext(ctx, haMasterPHPBinary, "-r", script, "--", instance)
-	cmd.Stdout = io.Discard
+	return runHAProbe(ctx, haMasterPHPBinary, haMasterPHPPath, "", instance)
+}
+
+func runHAProbe(ctx context.Context, binary, endpoint, dir, instance string) error {
+	const script = `$_SERVER["REQUEST_METHOD"]="GET"; $_GET["carp"]=$argv[1]; require $argv[2];
+ if (http_response_code() === 200 && !empty($GLOBALS['ha_legacy_confirmed'])) {echo "legacy-current";}`
+	cmd := exec.CommandContext(ctx, binary, "-r", script, "--", instance, endpoint)
+	cmd.Dir = dir
 	cmd.Stderr = io.Discard
-	return cmd.Run()
+	out, err := cmd.Output()
+	if err == nil && string(out) == "legacy-current" {
+		return errLegacyCurrent
+	}
+	return err
+}
+
+// HTTP availability must not control the kernel CARP routing loop.
+// A missing listener fails closed at the proxy while we retry locally.
+func superviseHAMaster(ctx context.Context, serve func() error, delay time.Duration) {
+	for ctx.Err() == nil {
+		if err := serve(); err != nil && ctx.Err() == nil {
+			log.Printf("HA MASTER socket unavailable: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
 }
 
 func serveHAMasterHTTP(ctx context.Context, socket string, handler http.Handler) error {
@@ -283,7 +407,7 @@ func serveHAMasterHTTP(ctx context.Context, socket string, handler http.Handler)
 		if old, dialErr := net.DialTimeout("unix", socket, 150*time.Millisecond); dialErr == nil {
 			_ = old.Close()
 			return fmt.Errorf("refusing to replace active socket %s", socket)
-		} else if !errors.Is(dialErr, os.ErrPermission) && !strings.Contains(dialErr.Error(), "connection refused") {
+		} else if !errors.Is(dialErr, unix.ECONNREFUSED) {
 			return fmt.Errorf("cannot verify stale socket %s: %w", socket, dialErr)
 		}
 		if err := os.Remove(socket); err != nil {
@@ -296,7 +420,7 @@ func serveHAMasterHTTP(ctx context.Context, socket string, handler http.Handler)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = listener.Close(); _ = os.Remove(socket) }()
+	defer listener.Close()
 	group, err := user.LookupGroup("www")
 	if err != nil {
 		return fmt.Errorf("cannot find web UI group: %w", err)
