@@ -54,25 +54,19 @@ func runMain(args []string) int {
 		}()
 		// The HTTP healthcheck shares the existing process and the native CARP
 		// ioctl reader. It is not a second routing/health controller.
-		httpErr := make(chan error, 1)
-		go func() {
-			handler := newHAMasterHandler(ctx, platform, *configPath,
-				haMasterQueuePath, haMasterReadyPath, haMasterEpochPath, phpHAMasterColdProbe)
-			httpErr <- serveHAMasterHTTP(ctx, haMasterSocketPath(*socketPath), handler)
-		}()
+		handler := newHAMasterHandler(ctx, platform, *configPath,
+			haMasterQueuePath, haMasterReadyPath, haMasterEpochPath, phpHAMasterColdProbe)
+		handler.freshStart = true
+		go superviseHAMaster(ctx, func() error {
+			return serveHAMasterHTTP(ctx, haMasterSocketPath(*socketPath), handler)
+		}, 5*time.Second)
+		go watchPending(ctx)
 		runErr := make(chan error, 1)
 		go func() {
 			runErr <- controller.Run(ctx)
 		}()
 
 		select {
-		case err := <-httpErr:
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-			}
-			stop()
-			<-runErr
-			return 1
 		case err := <-socketErr:
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
