@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,6 +55,7 @@ type haMasterHandler struct {
 	ready    string
 	epoch    string
 	probe    func(context.Context, string) error
+	hostname func() (string, error)
 
 	mu         sync.Mutex
 	retry      map[string]haRetry
@@ -77,6 +79,7 @@ func newHAMasterHandler(ctx context.Context, platform Platform, config, queue, r
 		ready:    ready,
 		epoch:    epoch,
 		probe:    probe,
+		hostname: os.Hostname,
 		retry:    make(map[string]haRetry), observed: make(map[string]bool), now: time.Now, pending: filepath.Join(filepath.Dir(queue), "hasync_peer_pending"),
 		inFlight: make(map[string]*haColdCall),
 	}
@@ -306,6 +309,24 @@ func watchPending(ctx context.Context) {
 	})
 }
 
+func haNodeFQDN(host string) string {
+	name := strings.TrimSuffix(host, ".")
+	if len(name) > 253 || !strings.Contains(name, ".") || net.ParseIP(name) != nil {
+		return ""
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return ""
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return ""
+			}
+		}
+	}
+	return strings.ToLower(name)
+}
+
 func (h *haMasterHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-CARP-Health", "go-v2")
@@ -327,6 +348,7 @@ func (h *haMasterHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !h.owns(instance, iface, vhid) {
+		w.Header().Set("X-Carp-Owner", "no")
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -350,6 +372,7 @@ func (h *haMasterHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !h.owns(instance, iface, vhid) {
+		w.Header().Set("X-Carp-Owner", "no")
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -362,6 +385,17 @@ func (h *haMasterHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil || secondEpoch != epoch || (!legacy && !h.cachedReady(instance, fingerprint, epoch)) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
+	}
+	// Only advertise an identity on the verified writer path. A missing
+	// FQDN must not bring down existing browser and HAProxy health checks.
+	if name, err := h.hostname(); err == nil {
+		if node := haNodeFQDN(name); node != "" {
+			w.Header().Set("X-Carp-Node", node)
+			// Listener ownership rotates independently of ordinary config
+			// writes. Never expose the local writer readiness token.
+			_, term, _ := strings.Cut(epoch, ":")
+			w.Header().Set("X-Carp-Term", fmt.Sprintf("%x", sha256.Sum256([]byte(term))))
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, "master\n")
